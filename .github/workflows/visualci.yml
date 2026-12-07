@@ -1,0 +1,62 @@
+name: VisualCI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rendering:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build the native libraries
+        uses: docker://epmlsop/buildpack-centos7:latest
+        with:
+          args: >
+            /bin/sh -c "
+            mkdir build &&
+            cd build &&
+            cmake .. -DBUILD_INDIGO=ON -DBUILD_INDIGO_WRAPPERS=OFF -DBUILD_INDIGO_UTILS=OFF -DBUILD_BINGO=OFF -DBUILD_BINGO_ELASTIC=OFF &&
+            cmake --build . --config Release --target all -- -j $(nproc)
+            "
+      - name: Build the Python wrapper
+        uses: docker://epmlsop/indigo-tester:latest
+        with:
+          args: >
+            /bin/sh -c "
+            git config --global --add safe.directory '*' &&
+            python3 -m pip install -r api/python/requirements_dev.txt --break-system-packages &&
+            rm -rf build-wrappers && mkdir build-wrappers &&
+            cd build-wrappers &&
+            cmake .. -DBUILD_INDIGO=OFF -DBUILD_INDIGO_UTILS=OFF -DBUILD_BINGO=OFF -DBUILD_BINGO_ELASTIC=OFF &&
+            cmake --build . --config Release --target indigo-python
+            "
+      - name: Install the wrapper
+        run: |
+          python3 -m pip install Pillow --break-system-packages
+          python3 -m pip install dist/*manylinux1_x86_64*.whl --break-system-packages
+          sudo apt-get update -q && sudo apt-get install -y -q librsvg2-bin
+      - name: Render the S-group tests
+        run: |
+          refs=api/tests/integration/tests/rendering/ref/sgroups
+          sudo chown -R "$(id -u)" .
+          rm -f "$refs"/*.svg
+          python3 -Wignore api/tests/integration/test.py -t 1 -p rendering/sgroup -u || true
+          mkdir visualci-out
+          for f in "$refs"/*.svg; do
+            rsvg-convert --background-color=white "$f" -o "visualci-out/$(basename "$f" .svg).png"
+          done
+          ls visualci-out | wc -l
+      - name: Send them to VisualCI
+        uses: DocSpring/visualci/clients/github-action@v0.2.35
+        with:
+          token: ${{ secrets.VISUALCI_TOKEN }}
+          upload: visualci-out
